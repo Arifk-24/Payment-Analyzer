@@ -363,15 +363,7 @@ export class SqliteClient {
         GROUP_CONCAT(DISTINCT clean_party_name) AS payees
       FROM transactions
       WHERE utr_reference IS NOT NULL AND TRIM(utr_reference) != ''
-      GROUP BY
-        UPPER(TRIM(utr_reference)),
-        source_type,
-        transaction_date,
-        COALESCE(transaction_time, ''),
-        UPPER(TRIM(clean_party_name)),
-        amount,
-        flow_type,
-        UPPER(TRIM(raw_description))
+      GROUP BY UPPER(TRIM(utr_reference))
       HAVING COUNT(*) > 1
 
       UNION ALL
