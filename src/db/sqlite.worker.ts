@@ -84,6 +84,34 @@ function investmentFlowTypeSql(
   END`;
 }
 
+function rankedTransactionsByDedupKeySql(): string {
+  return `
+    SELECT
+      id,
+      ROW_NUMBER() OVER (
+        PARTITION BY
+          CASE
+            WHEN utr_reference IS NOT NULL AND TRIM(utr_reference) != ''
+            THEN UPPER(TRIM(utr_reference))
+          END,
+          CASE WHEN utr_reference IS NULL OR TRIM(utr_reference) = '' THEN source_type END,
+          CASE WHEN utr_reference IS NULL OR TRIM(utr_reference) = '' THEN transaction_date END,
+          CASE WHEN utr_reference IS NULL OR TRIM(utr_reference) = '' THEN COALESCE(transaction_time, '') END,
+          CASE WHEN utr_reference IS NULL OR TRIM(utr_reference) = '' THEN UPPER(TRIM(clean_party_name)) END,
+          CASE WHEN utr_reference IS NULL OR TRIM(utr_reference) = '' THEN amount END,
+          CASE WHEN utr_reference IS NULL OR TRIM(utr_reference) = '' THEN flow_type END,
+          CASE WHEN utr_reference IS NULL OR TRIM(utr_reference) = '' THEN UPPER(TRIM(raw_description)) END
+        ORDER BY
+          CASE WHEN scope = 'self' THEN 0 ELSE 1 END,
+          CASE WHEN classification_reason = 'User manual override' THEN 0 ELSE 1 END,
+          CASE WHEN requires_review = 0 THEN 0 ELSE 1 END,
+          confidence_score DESC,
+          id
+      ) AS duplicate_rank
+    FROM transactions
+  `;
+}
+
 async function ensureDatabaseInitialized() {
   if (!initPromise) {
     initPromise = initializeDatabase();
@@ -511,44 +539,29 @@ async function runMigrations() {
     )
     WHERE utr_reference IS NULL OR TRIM(utr_reference) = ''
   `);
-  db.exec('DROP INDEX IF EXISTS idx_tx_unique_utr');
-  const duplicateUtrEventGroups = executeQuery(`
-    SELECT COUNT(*) AS count
-    FROM (
-      SELECT UPPER(TRIM(utr_reference))
-      FROM transactions
-      WHERE utr_reference IS NOT NULL AND TRIM(utr_reference) != ''
-      GROUP BY
-        UPPER(TRIM(utr_reference)),
-        source_type,
-        transaction_date,
-        COALESCE(transaction_time, ''),
-        UPPER(TRIM(clean_party_name)),
-        amount,
-        flow_type,
-        UPPER(TRIM(raw_description))
-      HAVING COUNT(*) > 1
-    )
-  `)[0]?.count ?? 0;
-  if (duplicateUtrEventGroups === 0) {
+  const rankedTransactions = rankedTransactionsByDedupKeySql();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec('DROP INDEX IF EXISTS idx_tx_unique_utr');
+    db.exec('DROP INDEX IF EXISTS idx_tx_unique_utr_event');
     db.exec(`
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_unique_utr_event
-      ON transactions(
-        UPPER(TRIM(utr_reference)),
-        source_type,
-        transaction_date,
-        COALESCE(transaction_time, ''),
-        UPPER(TRIM(clean_party_name)),
-        amount,
-        flow_type,
-        UPPER(TRIM(raw_description))
-      )
+      WITH ranked AS (${rankedTransactions})
+      DELETE FROM transactions
+      WHERE id IN (SELECT id FROM ranked WHERE duplicate_rank > 1)
+    `);
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_unique_utr
+      ON transactions(UPPER(TRIM(utr_reference)))
       WHERE utr_reference IS NOT NULL AND TRIM(utr_reference) != ''
     `);
-  } else {
-    console.warn(
-      `[SQLite] Found ${duplicateUtrEventGroups} existing duplicate UTR event group(s); preserving existing rows and enforcing import-time deduplication`
-    );
+    db.exec('COMMIT');
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch (rollbackError) {
+      console.error('[SQLite] Failed to roll back UTR uniqueness migration:', rollbackError);
+    }
+    throw error;
   }
 
   // Remove legacy hash-based dedupe if an older DB still has it.
@@ -1098,15 +1111,15 @@ function insertTransactionsBatch(
         OR (
           (? IS NULL OR TRIM(?) = '')
           AND (existing.utr_reference IS NULL OR TRIM(existing.utr_reference) = '')
+          AND existing.source_type = ?
+          AND existing.transaction_date = ?
+          AND COALESCE(existing.transaction_time, '') = COALESCE(?, '')
+          AND UPPER(TRIM(existing.clean_party_name)) = UPPER(TRIM(?))
+          AND existing.amount = ?
+          AND existing.flow_type = ?
+          AND UPPER(TRIM(existing.raw_description)) = UPPER(TRIM(?))
         )
       )
-        AND existing.source_type = ?
-        AND existing.transaction_date = ?
-        AND COALESCE(existing.transaction_time, '') = COALESCE(?, '')
-        AND UPPER(TRIM(existing.clean_party_name)) = UPPER(TRIM(?))
-        AND existing.amount = ?
-        AND existing.flow_type = ?
-        AND UPPER(TRIM(existing.raw_description)) = UPPER(TRIM(?))
     )
   `;
   let totalRowsModified = 0;
@@ -1131,6 +1144,7 @@ function insertTransactionsBatch(
           tx.needsUserReview ? 1 : 0,
           tx.scope || 'self',
           tx.classificationReason,
+          utrReference,
           utrReference,
           utrReference,
           utrReference,
@@ -1169,32 +1183,7 @@ function deduplicateTransactions(
   database: SQLiteDatabase,
   expectedDuplicateRows: number
 ): number {
-  const rankedTransactions = `
-    SELECT
-      id,
-      ROW_NUMBER() OVER (
-        PARTITION BY
-          CASE
-            WHEN utr_reference IS NOT NULL AND TRIM(utr_reference) != ''
-            THEN UPPER(TRIM(utr_reference))
-            ELSE ''
-          END,
-          source_type,
-          transaction_date,
-          COALESCE(transaction_time, ''),
-          UPPER(TRIM(clean_party_name)),
-          amount,
-          flow_type,
-          UPPER(TRIM(raw_description))
-        ORDER BY
-          CASE WHEN scope = 'self' THEN 0 ELSE 1 END,
-          CASE WHEN classification_reason = 'User manual override' THEN 0 ELSE 1 END,
-          CASE WHEN requires_review = 0 THEN 0 ELSE 1 END,
-          confidence_score DESC,
-          id
-      ) AS duplicate_rank
-    FROM transactions
-  `;
+  const rankedTransactions = rankedTransactionsByDedupKeySql();
 
   database.exec('BEGIN IMMEDIATE');
   try {
